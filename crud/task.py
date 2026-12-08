@@ -3,6 +3,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from models import task
 from models.task import CareerTask
 
 
@@ -69,3 +70,19 @@ def find_recent_task(
         .order_by(CareerTask.id.desc())
         .first()
     )
+
+
+def update_task_status(
+    db: Session,
+    user_id: str,
+    task_id: int,
+    status: str = "done",
+) -> Optional[CareerTask]:
+    """把任务状态改成 status，返回更新后的对象；不存在或不属于该用户返回 None。"""
+    task = get_task_by_id(db, user_id, task_id)
+    if task is None:
+        return None
+    task.status = status
+    db.commit()
+    db.refresh(task)
+    return task

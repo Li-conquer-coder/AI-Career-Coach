@@ -47,10 +47,13 @@ def _sse(payload: dict, event: str | None = None) -> str:
 
 
 def _save_assistant(user_id: str, content: str) -> None:
-    """落库必须用新的 Session。
+    """落库用独立的 Session，不依赖请求作用域的 db。
 
-    请求作用域的 db 在响应开始推送前就会被 FastAPI 关闭，生成器里再用它是不可靠的。
-    这里同步写库，放在 finally 里，客户端断开（生成器被取消）时也能执行。
+    实测（FastAPI 0.150 + Starlette 1.9）：yield 依赖的清理发生在流式响应结束之后，
+    所以这里理论上也能复用请求的 db。但不同 FastAPI 版本的清理时机变过，而且流式
+    期间长期占着请求级 session 会把连接绑在请求上；独立 Session 让落库与 HTTP 生命
+    周期解耦，工具层也能脱离 HTTP 单独调用。
+    同步写库放在 finally 里，客户端断开（生成器被取消）时也能执行。
     """
     if not content:
         return

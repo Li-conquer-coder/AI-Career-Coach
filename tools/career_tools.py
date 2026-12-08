@@ -17,6 +17,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from sqlalchemy.orm import Session
+from sqlalchemy.testing import db
 
 from crud import chat as crud_chat  # noqa: F401  search_history 会用到
 from crud import task as crud_task
@@ -48,6 +49,10 @@ class CreateTaskArgs(BaseModel):
 
 class GetTaskStatusArgs(BaseModel):
     task_id: int = Field(..., gt=0, description="任务 ID，来自 create_task 返回的 task_id。")
+
+
+class CompleteTaskArgs(BaseModel):
+    task_id: int = Field(..., gt=0, description="要标记为完成的任务 ID。")
 
 
 class SearchHistoryArgs(BaseModel):
@@ -86,6 +91,11 @@ TOOLS = [
         "get_task_status",
         "按任务 ID 查询当前用户的任务详情和状态。用户问「任务 3 怎么样了」时调用。",
         GetTaskStatusArgs,
+    ),
+    _tool(
+        "complete_task",
+        "把某个任务标记为已完成。用户说「任务 3 做完了」「帮我标记完成」时调用。",
+        CompleteTaskArgs,
     ),
     _tool(
         "search_history",
@@ -236,6 +246,34 @@ async def _search_history(user_id: str, args: SearchHistoryArgs) -> dict[str, An
     return await asyncio.to_thread(_work)
 
 
+async def _complete_task(user_id: str, args: CompleteTaskArgs) -> dict[str, Any]:
+    """把任务状态改成 done。
+
+    成功时返回：
+        {"ok": True, "task": {"task_id": 4, ..., "status": "done"}}
+    任务不存在或不属于当前用户时返回：
+        {"ok": False, "error": "task_not_found", "message": "..."}
+    """
+
+    def _work() -> dict[str, Any]:
+        db = SessionLocal()
+        try:
+            task = crud_task.update_task_status(
+                db, user_id=user_id, task_id=args.task_id, status="done"
+            )
+            if task is None:
+                return {
+                    "ok": False,
+                    "error": "task_not_found",
+                    "message": f"任务 {args.task_id} 不存在或不属于当前用户",
+                }
+            return {"ok": True, "task": _task_to_dict(task)}
+        finally:
+            db.close()
+
+    return await asyncio.to_thread(_work)
+
+
 # ---------------------------------------------------------------------------
 # 5. 执行层
 # ---------------------------------------------------------------------------
@@ -244,20 +282,27 @@ _HANDLERS: dict[str, tuple[type[BaseModel], Any]] = {
     "create_task": (CreateTaskArgs, _create_task),
     "get_task_status": (GetTaskStatusArgs, _get_task_status),
     "search_history": (SearchHistoryArgs, _search_history),
+    "complete_task": (CompleteTaskArgs, _complete_task),
 }
 
 
 async def _invoke(handler, user_id: str, args: BaseModel) -> dict[str, Any]:
-    """执行单个工具调用。
+    """执行单个工具调用：每次最多 5 秒，超时重试一次。
 
-    TODO(你): 在这里加「5 秒超时 + 超时重试一次」。
-
-    现在只是直接执行。改成超时版时注意：
-    - 只用 asyncio.wait_for 包住 handler(user_id, args)，别把 JSON 解析/校验也包进去。
-    - 第二次仍然超时 → 返回 {"ok": False, "error": "tool_timeout", "message": "..."}。
-    - 只对超时重试；其他异常照旧往上抛，由 execute_tool 转成 tool_error。
+    只对超时重试：数据库报错、参数错误这类注定失败的异常重试没有意义，
+    直接往上抛，由 execute_tool 转成 tool_error。
     """
-    return await handler(user_id, args)
+    try:
+        return await asyncio.wait_for(handler(user_id, args), timeout=5)
+    except asyncio.TimeoutError:
+        try:
+            return await asyncio.wait_for(handler(user_id, args), timeout=5)
+        except asyncio.TimeoutError:
+            return {
+                "ok": False,
+                "error": "tool_timeout",
+                "message": "工具执行超过 5 秒",
+            }
 
 
 async def execute_tool(name: str, raw_arguments: str, user_id: str) -> str:
