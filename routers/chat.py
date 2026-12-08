@@ -1,112 +1,141 @@
+import json
+import logging
 import os
-from dotenv import load_dotenv
-from fastapi import APIRouter,Depends
-from pydantic import BaseModel
-from openai import AsyncOpenAI
-from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
-from models.chat import ChatMessage
-from crud import chat as crud_chat
-from db.session import get_db
 from datetime import datetime
 
+from dotenv import load_dotenv
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import StreamingResponse
+from openai import AsyncOpenAI
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from crud import chat as crud_chat
+from db.session import SessionLocal, get_db
+from tools.career_tools import TOOLS, execute_tool
 
 load_dotenv()
 router = APIRouter(prefix="/chat", tags=["AI导师"])
+logger = logging.getLogger(__name__)
 
-api_key=os.getenv("DEEPSEEK_API_KEY")
+client = AsyncOpenAI(api_key=os.getenv("DEEPSEEK_API_KEY"), base_url="https://api.deepseek.com")
 
-
-client = AsyncOpenAI(api_key=api_key,base_url="https://api.deepseek.com")
-
-class ChatRequest(BaseModel):
-    message: str
-    user_id: str
-
-system_prompt = """
+SYSTEM_PROMPT = """
 你是一个务实、温柔、懂年轻人技术路线的赛博导师。
 你知道用户是一个211大二学生，正在死磕 FastAPI 和 AI Agent，目标是找大厂实习。
 当用户跟你说话时：
 1. 绝对不熬空洞的鸡汤。
 2. 先共情他的情绪，然后给出极其具体的、可执行的微小行动清单。
+3. 需要建任务、查任务、搜历史对话时调用工具，不要编造任务 ID。
 """
 
 
+class ChatRequest(BaseModel):
+    message: str
+    user_id: str
 
-def get_current_time():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-tools = [
-    {
-        "type":"function",
-        "function":{
-            "name":"get_current_time",
-            "description":"获取真实时间",
-            "parameters":{"type":"object","properties":{}}
-        }
-    }
-]
+def _system_message() -> str:
+    """每次请求现算日期，模型才能把「明天」换算成具体日期。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    return f"{SYSTEM_PROMPT}\n今天是 {today}。用户说「明天」「下周」时，先换算成具体日期再调用工具。"
+
+
+def _sse(payload: dict, event: str | None = None) -> str:
+    prefix = f"event: {event}\n" if event else ""
+    return f"{prefix}data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _save_assistant(user_id: str, content: str) -> None:
+    """落库必须用新的 Session。
+
+    请求作用域的 db 在响应开始推送前就会被 FastAPI 关闭，生成器里再用它是不可靠的。
+    这里同步写库，放在 finally 里，客户端断开（生成器被取消）时也能执行。
+    """
+    if not content:
+        return
+    db = SessionLocal()
+    try:
+        crud_chat.create_chat_message(db, user_id=user_id, role="assistant", content=content)
+    except Exception:
+        # 落库失败不应该影响已经推给客户端的内容，但必须留下日志，
+        # 否则像「content 超长插入失败」这种问题会被静默吞掉。
+        logger.exception("保存 assistant 消息失败：user_id=%s", user_id)
+    finally:
+        db.close()
 
 
 @router.post("/")
-async def chat(request: ChatRequest,db: Session=Depends(get_db)):
-    try:
-        crud_chat.create_chat_message(db,user_id=request.user_id, role="user",content=request.message)
+async def chat(payload: ChatRequest, request: Request, db: Session = Depends(get_db)):
+    # 1. 先落用户消息。此时请求作用域的 db 还活着。
+    crud_chat.create_chat_message(
+        db, user_id=payload.user_id, role="user", content=payload.message
+    )
+    recent = crud_chat.get_recent_messages(db, user_id=payload.user_id, limit=10)
 
-        recent_msgs = crud_chat.get_recent_messages(db,user_id=request.user_id,limit=10)
+    messages = [{"role": "system", "content": _system_message()}]
+    messages.extend({"role": m.role, "content": m.content} for m in recent)
 
+    # 2. 第一轮非流式：让模型决定要不要调工具。
+    #    非流式是因为要一次性拿到完整的 tool_calls，流式里拼 tool_calls 容易出错。
+    first = await client.chat.completions.create(
+        model="deepseek-chat",
+        messages=messages,
+        tools=TOOLS,
+        stream=False,
+    )
+    reply = first.choices[0].message
 
-        messages = [{"role":"system","content":system_prompt}]
-        for msg in recent_msgs:
-            messages.append({"role":msg.role,"content":msg.content})
+    if reply.tool_calls:
+        # assistant 消息必须原样带回 tool_calls，模型才知道后面这些 tool 结果是给谁的
+        messages.append(reply.model_dump(exclude_none=True))
+        for call in reply.tool_calls:
+            # user_id 只从请求来，模型无权指定以谁的身份操作
+            result = await execute_tool(
+                call.function.name, call.function.arguments, payload.user_id
+            )
+            messages.append(
+                {"role": "tool", "tool_call_id": call.id, "content": result}
+            )
+        precomputed = ""
+    else:
+        # 没有工具调用：第一轮已经拿到完整回答，不用再请求一次
+        precomputed = reply.content or ""
 
+    async def event_stream():
+        full_reply = ""
+        disconnected = False
+        try:
+            if precomputed:
+                full_reply = precomputed
+                yield _sse({"content": precomputed})
 
-
-        async def generate_response():
-            full_reply = ""
-            try:
-                response = await client.chat.completions.create(
+            if reply.tool_calls:
+                # 3. 第二轮流式：把工具结果交给模型，边生成边推
+                stream = await client.chat.completions.create(
                     model="deepseek-chat",
                     messages=messages,
-                    tools=tools,
-                    stream=False
+                    stream=True,
                 )
-                response_message = response.choices[0].message
-                if response_message.tool_calls:
-                    tool_call = response_message.tool_calls[0]
-                    function_name = tool_call.function.name
-                    if function_name == "get_current_time":
-                        current_time = get_current_time()
+                async for chunk in stream:
+                    if await request.is_disconnected():
+                        disconnected = True
+                        break
+                    delta = chunk.choices[0].delta.content
+                    if delta:
+                        full_reply += delta
+                        yield _sse({"content": delta})
 
-                        messages.append(response_message.model_dump())
-                        messages.append({
-                            "role":"tool",
-                            "tool_call_id":tool_call.id,
-                            "name":function_name,
-                            "content":current_time
-                        })
-                        final_response = await client.chat.completions.create(
-                            model="deepseek-chat",
-                            messages=messages,
-                            stream = True
-                        )
-                        async for chunk in final_response:
-                            content = chunk.choices[0].delta.content
-                            if content:
-                                full_reply += content
-                                yield content
+            if not disconnected:
+                yield _sse({"done": True})
+        except Exception as exc:  # noqa: BLE001
+            yield _sse({"error": str(exc)}, event="error")
+        finally:
+            # 无论正常结束、报错还是客户端断开，已生成的内容都要落库
+            _save_assistant(payload.user_id, full_reply)
 
-                else:
-                    full_reply = response_message.content
-                    yield full_reply
-
-
-                crud_chat.create_chat_message(db,user_id=request.user_id,role="assistant",content=full_reply)
-            except Exception as e:
-                yield f"\n[发生错误: {str(e)}]"
-        return StreamingResponse(generate_response(),media_type="text/event-stream")
-
-
-
-    except Exception as e:
-        return {"status":"error","message":str(e)}
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
